@@ -70,7 +70,7 @@ func load_game_data() -> void:
 	if f == null:
 		push_error("Missing game data")
 		return
-	var text := f.get_as_text()
+	var text := f.get_as_text().replace("\n", "").replace("\r", "")
 	f.close()
 	var parsed = JSON.parse_string(text)
 	if typeof(parsed) != TYPE_DICTIONARY:
