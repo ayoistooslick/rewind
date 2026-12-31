@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GODOT_VERSION: 4.8
+      GODOT_RELEASE: 4.8-stable
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Godot
+        run: |
+          wget -q https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_linux.x86_64.zip
+          unzip -q Godot_v4.8-stable_linux.x86_64.zip
+          chmod +x Godot_v4.8-stable_linux.x86_64
+          echo "$PWD" >> $GITHUB_PATH
+          wget -q https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_export_templates.tpz
+          mkdir -p "$HOME/.local/share/godot/export_templates/4.8.stable"
+          unzip -q -o Godot_v4.8-stable_export_templates.tpz -d "$HOME/.local/share/godot/export_templates/4.8.stable"
+
+      - name: Import project
+        run: ./Godot_v4.8-stable_linux.x86_64 --headless --path godot --import
+
+      - name: Run tests
+        run: ./Godot_v4.8-stable_linux.x86_64 --headless --path godot res://tests/test_scene.tscn
+
+      - name: Generate debug keystore
+        run: |
+          cd godot
+          keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Export Windows
+        run: ./Godot_v4.8-stable_linux.x86_64 --headless --path godot --export-release "Windows Desktop" godot/build/REWIND-Windows-x86_64.exe
+
+      - name: Package Windows
+        run: |
+          cd godot/build
+          zip REWIND-Windows-x86_64.zip REWIND-Windows-x86_64.exe REWIND-Windows-x86_64.pck
+
+      - name: Export Web
+        run: ./Godot_v4.8-stable_linux.x86_64 --headless --path godot --export-release "Web" godot/build/REWIND-Web.html
+
+      - name: Package Web
+        run: |
+          cd godot/build
+          zip -r REWIND-Web.zip REWIND-Web.*
+
+      - name: Export Android
+        run: |
+          export JAVA_HOME=$(dirname $(dirname $(readlink -f $(which java))))
+          export ANDROID_HOME="$ANDROID_SDK_ROOT"
+          ./Godot_v4.8-stable_linux.x86_64 --headless --path godot --export-debug "Android" godot/build/REWIND-Android.apk
+
+      - name: Check artifacts
+        run: |
+          test -s godot/build/REWIND-Android.apk
+          test -s godot/build/REWIND-Windows-x86_64.zip
+          test -s godot/build/REWIND-Web.zip
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: builds
+          path: |
+            godot/build/REWIND-Android.apk
+            godot/build/REWIND-Windows-x86_64.zip
+            godot/build/REWIND-Web.zip

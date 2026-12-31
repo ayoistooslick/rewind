@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Godot
+        run: |
+          wget -q https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_linux.x86_64.zip
+          unzip -q Godot_v4.8-stable_linux.x86_64.zip
+          chmod +x Godot_v4.8-stable_linux.x86_64
+          echo "$PWD" >> $GITHUB_PATH
+          wget -q https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_export_templates.tpz
+          mkdir -p "$HOME/.local/share/godot/export_templates/4.8.stable"
+          unzip -q -o Godot_v4.8-stable_export_templates.tpz -d "$HOME/.local/share/godot/export_templates/4.8.stable"
+
+      - name: Import and test
+        run: |
+          ./Godot_v4.8-stable_linux.x86_64 --headless --path godot --import
+          ./Godot_v4.8-stable_linux.x86_64 --headless --path godot res://tests/test_scene.tscn
+
+      - name: Generate debug keystore
+        run: |
+          cd godot
+          keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Export
+        run: |
+          ./Godot_v4.8-stable_linux.x86_64 --headless --path godot --export-release "Windows Desktop" godot/build/REWIND-Windows-x86_64.exe
+          ./Godot_v4.8-stable_linux.x86_64 --headless --path godot --export-release "Web" godot/build/REWIND-Web.html
+          export ANDROID_HOME="$ANDROID_SDK_ROOT"
+          ./Godot_v4.8-stable_linux.x86_64 --headless --path godot --export-debug "Android" godot/build/REWIND-Android.apk
+          cd godot/build
+          zip REWIND-Windows-x86_64.zip REWIND-Windows-x86_64.exe REWIND-Windows-x86_64.pck
+          zip -r REWIND-Web.zip REWIND-Web.*
+          sha256sum REWIND-Android.apk REWIND-Windows-x86_64.zip REWIND-Web.zip > SHA256SUMS.txt
+
+      - name: Create release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            godot/build/REWIND-Android.apk \
+            godot/build/REWIND-Windows-x86_64.zip \
+            godot/build/REWIND-Web.zip \
+            godot/build/SHA256SUMS.txt \
+            --title "${{ github.ref_name }}" \
+            --notes "REWIND release ${{ github.ref_name }}"
