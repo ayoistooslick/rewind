@@ -5,7 +5,7 @@ var trees: Dictionary = {}
 func _ready() -> void:
 	var f := FileAccess.open("res://data/dialogue.json", FileAccess.READ)
 	if f:
-		var parsed = JSON.parse_string(f.get_as_text())
+		var parsed = JSON.parse_string(f.get_as_text().replace("\n", "").replace("\r", ""))
 		f.close()
 		if typeof(parsed) == TYPE_DICTIONARY:
 			trees = parsed
