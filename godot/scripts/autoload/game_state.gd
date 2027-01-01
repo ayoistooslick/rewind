@@ -1,7 +1,8 @@
 extends Node
 
 const SAVE_VERSION := 1
-const GAME_DATA_PATH := "res://data/game_data.json"
+const GAME_DATA_PARTS := 9
+const GAME_DATA_PLAIN := "res://data/game_data.json"
 
 var data: Dictionary = {}
 var started := false
@@ -65,13 +66,32 @@ func _ready() -> void:
 	load_game_data()
 	reset_for_new_game(false)
 
+func _read_game_data_text() -> String:
+	var text := ""
+	var packed := PackedByteArray()
+	for i in range(GAME_DATA_PARTS):
+		var part_path := "res://data/game_data.part%02d.dat" % i
+		if FileAccess.file_exists(part_path):
+			var pf := FileAccess.open(part_path, FileAccess.READ)
+			if pf != null:
+				packed.append_array(pf.get_buffer(pf.get_length()))
+				pf.close()
+	if packed.size() > 0:
+		var unpacked: PackedByteArray = packed.decompress_dynamic(4 * 1024 * 1024, FileAccess.COMPRESSION_GZIP)
+		if unpacked.size() > 0:
+			text = unpacked.get_string_from_utf8()
+	if text.strip_edges() == "" and FileAccess.file_exists(GAME_DATA_PLAIN):
+		var f2 := FileAccess.open(GAME_DATA_PLAIN, FileAccess.READ)
+		if f2 != null:
+			text = f2.get_as_text()
+			f2.close()
+	return text.replace("\n", "").replace("\r", "")
+
 func load_game_data() -> void:
-	var f := FileAccess.open(GAME_DATA_PATH, FileAccess.READ)
-	if f == null:
+	var text := _read_game_data_text()
+	if text.strip_edges() == "":
 		push_error("Missing game data")
 		return
-	var text := f.get_as_text().replace("\n", "").replace("\r", "")
-	f.close()
 	var parsed = JSON.parse_string(text)
 	if typeof(parsed) != TYPE_DICTIONARY:
 		push_error("Invalid game data")
@@ -113,8 +133,8 @@ func load_game_data() -> void:
 	for e in ev_list:
 		evidence[e["id"]] = {
 			"id": e["id"],
-			"title": e.get("name", e.get("title","")),
-			"summary": e.get("description", e.get("summary","")),
+			"title": e.get("name", e.get("title", "")),
+			"summary": e.get("description", e.get("summary", "")),
 			"discovered": false,
 			"discovered_at": -1.0,
 			"location": e.get("location", ""),
@@ -255,9 +275,6 @@ func can_accuse() -> bool:
 	for id in required:
 		if not evidence.has(id) or not evidence[id].discovered:
 			return false
-	if not memories.has("m_gaku_admits") or not memories["m_gaku_admits"].discovered:
-		# admission optional but at least one contradiction memory
-		pass
 	return true
 
 func evaluate_ending() -> String:
@@ -334,9 +351,6 @@ func load_from_disk(slot: String = "autosave") -> bool:
 	var parsed = JSON.parse_string(text)
 	if typeof(parsed) != TYPE_DICTIONARY:
 		return false
-	if int(parsed.get("version", 0)) != SAVE_VERSION:
-		# Attempt basic migration: accept older if keys exist.
-		pass
 	loop_count = int(parsed.get("loop_count", 0))
 	time_minutes = float(parsed.get("time_minutes", start_minutes))
 	current_zone = str(parsed.get("current_zone", "hq"))
