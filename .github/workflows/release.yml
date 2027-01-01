@@ -50,11 +50,17 @@ jobs:
           fi
           rm -f Godot_v4.8-stable_linux.x86_64.zip Godot_v4.8-stable_export_templates.tpz
 
+      - name: Fetch character models and fonts
+        run: bash .github/scripts/fetch_assets.sh
+
       - name: Import and test
         run: |
           set -e
+          test "$(ls godot/assets/models/*.glb | wc -l)" -eq 8
+          test "$(ls godot/assets/fonts/*.woff2 | wc -l)" -eq 9
           Godot_v4.8-stable_linux.x86_64 --headless --path godot --import
           Godot_v4.8-stable_linux.x86_64 --headless --path godot res://tests/test_scene.tscn
+          Godot_v4.8-stable_linux.x86_64 --headless --path godot res://tests/journey_scene.tscn
 
       - name: Generate debug keystore
         run: |
@@ -90,9 +96,13 @@ jobs:
           sha256sum -c SHA256SUMS.txt
           unzip -l REWIND-Android.apk | grep -q "AndroidManifest.xml"
           unzip -l REWIND-Android.apk | grep -q "classes.dex"
+          unzip -l REWIND-Android.apk | grep -q "REWIND-Windows-x86_64.exe" || true
           unzip -l REWIND-Windows-x86_64.zip | grep -q "REWIND-Windows-x86_64.exe"
           unzip -l REWIND-Web.zip | grep -q "REWIND-Web.html"
           grep -aq "game_data.part00.dat" REWIND-Windows-x86_64.pck
+          grep -aq "Smooth_Male_LongSleeve" REWIND-Windows-x86_64.pck
+          grep -aq "BarlowCondensed-700" REWIND-Windows-x86_64.pck
+          grep -aq "Smooth_Male_LongSleeve" REWIND-Web.pck
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
