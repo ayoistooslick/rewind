@@ -1,501 +1,937 @@
 extends Node3D
 
-@onready var player = null
-var world: Node3D
-var ui: CanvasLayer
-var hud: Control
-var time_label: Label
-var district_label: Label
-var prompt_label: Label
-var toast_label: Label
-var dialogue_panel: Control
-var speaker_label: Label
-var text_label: Label
-var choices_box: VBoxContainer
-var notebook_panel: Control
-var evidence_panel: Control
-var pause_panel: Control
-var settings_panel: Control
-var ending_panel: Control
+## REWIND — main game controller. Wires world, player, cinematics, investigation
+## systems, time loop and endings together.
 
+const WorldBuilder = preload("res://scripts/world_builder.gd")
+const GameUI = preload("res://scripts/ui/game_ui.gd")
+const EXIT_SIDE := {"hq": -1.0, "cafe": -1.0, "kayo_apt": -1.0, "sachiko": -1.0, "annex": -1.0, "medical": 1.0, "transit": 1.0, "pump": -1.0}
+const REWIND_SECONDS := 6.5
+
+var world: Node3D
+var player: CharacterBody3D
+var ui: CanvasLayer
+var cine_cam: Camera3D
 var dialogue_active := false
-var current_tree := {}
-var current_node_id := ""
-var current_npc := ""
-var mobile_joy_touch := -1
-var mobile_cam_touch := -1
-var mobile_joy_center := Vector2.ZERO
-var mobile_joy_radius := 80.0
+var dialogue_tree: Dictionary = {}
+var dialogue_node_id := ""
+var dialogue_npc_id := ""
+var dialogue_npc: Node3D = null
+var dialogue_choices: Array = []
+var dialogue_speaker_id := ""
+var inspect_current: Dictionary = {}
+var modal := ""
+var ending_active := false
+var rewinding := false
+var transitioning := false
+var driving_car: Node3D = null
+var best_interactable: Dictionary = {}
+var best_npc: Node3D = null
+var best_vehicle: Node3D = null
+var joystick_touch := -1
+var camera_touch := -1
+var joystick_center := Vector2.ZERO
+var pulse_t := 0.0
+var hud_timer := 0.0
+var time_sync_timer := 0.0
+var weather_bucket := -1
+var current_rain := 0.12
+var spoke_once := false
 
 func _ready() -> void:
 	add_to_group("game")
-	build_world()
-	build_ui()
-	# player
-	var ps = load("res://scenes/player.tscn")
-	player = ps.instantiate()
-	add_child(player)
-	var start = GameState.player_start
-	player.global_position = Vector3(float(start.get("x",0)), 0, float(start.get("z",0)))
-	GameState.started = true
-	GameState.time_changed.connect(_on_time_changed)
-	get_viewport().size_changed.connect(_update_mobile_layout)
-	_update_mobile_layout()
-
-func build_world() -> void:
+	GameState.paused = false
+	GameState.input_locked = false
+	GameState.loading = false
+	# Cinematic camera.
+	cine_cam = Camera3D.new()
+	cine_cam.name = "CineCam"
+	cine_cam.fov = 48.0
+	cine_cam.near = 0.08
+	cine_cam.far = 320.0
+	cine_cam.current = false
+	add_child(cine_cam)
+	# World.
 	world = Node3D.new()
 	world.name = "World"
+	world.set_script(WorldBuilder)
 	add_child(world)
-	var builder = Node3D.new()
-	builder.set_script(load("res://scripts/world_builder.gd"))
-	world.add_child(builder)
-
-func build_ui() -> void:
-	ui = CanvasLayer.new()
+	world.call("build")
+	# Player.
+	var ps = load("res://scenes/player.tscn") as PackedScene
+	player = ps.instantiate()
+	player.name = "Player"
+	add_child(player)
+	# UI.
+	ui = GameUI.new()
+	ui.name = "UI"
 	add_child(ui)
-	# HUD
-	hud = Control.new()
-	hud.set_anchors_preset(Control.PRESET_FULL_RECT)
-	ui.add_child(hud)
-	time_label = Label.new()
-	time_label.position = Vector2(20,20)
-	time_label.text = "08:00"
-	hud.add_child(time_label)
-	district_label = Label.new()
-	district_label.position = Vector2(20,45)
-	district_label.text = "Central"
-	hud.add_child(district_label)
-	prompt_label = Label.new()
-	prompt_label.position = Vector2(20, 70)
-	prompt_label.text = ""
-	hud.add_child(prompt_label)
-	toast_label = Label.new()
-	toast_label.position = Vector2(20, 100)
-	toast_label.text = ""
-	hud.add_child(toast_label)
-	# buttons
-	var notebook_btn = Button.new()
-	notebook_btn.text = "Notebook"
-	notebook_btn.position = Vector2(20, 130)
-	notebook_btn.pressed.connect(func(): toggle_notebook())
-	hud.add_child(notebook_btn)
-	var board_btn = Button.new()
-	board_btn.text = "Evidence"
-	board_btn.position = Vector2(120, 130)
-	board_btn.pressed.connect(func(): toggle_evidence())
-	hud.add_child(board_btn)
-	var pause_btn = Button.new()
-	pause_btn.text = "Pause"
-	pause_btn.position = Vector2(220, 130)
-	pause_btn.pressed.connect(func(): toggle_pause())
-	hud.add_child(pause_btn)
+	ui.call("setup", self)
+	GameState.notify.connect(_on_notify)
+	# Place the detective according to the current zone.
+	var zone := GameState.current_zone
+	if zone == "city":
+		player.place_at(GameState.player_position if GameState.player_position.length() > 0.1 else Vector3(8, 0.1, 8), PI)
+		world.set_zone("city")
+	else:
+		var sp: Dictionary = world.spawns.get(zone, {"pos": Vector3(8, 0.1, 8), "facing": 0.0})
+		player.place_at(sp["pos"], float(sp["facing"]))
+		world.set_zone(zone)
+	# Audio.
+	AudioManager.play_music("explore")
+	AudioManager.play_ambient("rain" if zone == "city" else "interior")
+	_update_weather(true)
+	# Opening beat.
+	if not spoke_once and GameState.time_minutes <= GameState.start_minutes + 5.0 and GameState.loop_count == 0:
+		spoke_once = true
+		if GameState.links.is_empty() and GameState.discovered_evidence_ids().is_empty():
+			GameState.record_timeline("08:00 — The shift begins. Kayo Hinazuki is missing.", "event")
+			ui.call("toast", "CASE 24-117", "Kayo Hinazuki has been missing for three nights. You have until 08:00 tomorrow.", "info")
+			ui.call("toast", "CONTROLS", "WASD move · Shift sprint · E interact · Tab notebook · B evidence board · M map · F drive · Esc menu", "info")
+	GameState.save_to_disk()
+	_update_cursor()
+	_update_hud(true)
 
-	# Dialogue panel
-	dialogue_panel = PanelContainer.new()
-	dialogue_panel.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
-	dialogue_panel.offset_top = -220
-	dialogue_panel.visible = false
-	ui.add_child(dialogue_panel)
-	var vbox = VBoxContainer.new()
-	dialogue_panel.add_child(vbox)
-	speaker_label = Label.new()
-	speaker_label.text = ""
-	vbox.add_child(speaker_label)
-	text_label = Label.new()
-	text_label.text = ""
-	text_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	vbox.add_child(text_label)
-	choices_box = VBoxContainer.new()
-	vbox.add_child(choices_box)
+func _on_notify(title: String, body: String, tone: String) -> void:
+	if ui != null:
+		ui.call("toast", title, body, tone)
 
-	# Notebook panel
-	notebook_panel = PanelContainer.new()
-	notebook_panel.set_anchors_preset(Control.PRESET_CENTER)
-	notebook_panel.custom_minimum_size = Vector2(700, 500)
-	notebook_panel.visible = false
-	ui.add_child(notebook_panel)
-	build_notebook_ui(notebook_panel)
+func _update_cursor() -> void:
+	var touch: bool = bool(ui.get("touch_mode"))
+	if OS.has_feature("mobile") or touch:
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	else:
+		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 
-	# Evidence panel
-	evidence_panel = PanelContainer.new()
-	evidence_panel.set_anchors_preset(Control.PRESET_CENTER)
-	evidence_panel.custom_minimum_size = Vector2(700, 500)
-	evidence_panel.visible = false
-	ui.add_child(evidence_panel)
-	build_evidence_ui(evidence_panel)
+# --------------------------------- input ---------------------------------
 
-	# Pause panel
-	pause_panel = PanelContainer.new()
-	pause_panel.set_anchors_preset(Control.PRESET_CENTER)
-	pause_panel.custom_minimum_size = Vector2(320, 300)
-	pause_panel.visible = false
-	ui.add_child(pause_panel)
-	var pv = VBoxContainer.new()
-	pause_panel.add_child(pv)
-	var t = Label.new(); t.text = "Paused"; pv.add_child(t)
-	var b1 = Button.new(); b1.text="Resume"; b1.pressed.connect(func(): toggle_pause()); pv.add_child(b1)
-	var b2 = Button.new(); b2.text="Save"; b2.pressed.connect(func(): SaveManager.save(); toast("Saved")); pv.add_child(b2)
-	var b3 = Button.new(); b3.text="Load"; b3.pressed.connect(func(): if SaveManager.load(): SceneManager.change_scene("res://scenes/game.tscn")); pv.add_child(b3)
-	var b4 = Button.new(); b4.text="Settings"; b4.pressed.connect(func(): settings_panel.visible = true); pv.add_child(b4)
-	var b5 = Button.new(); b5.text="Main Menu"; b5.pressed.connect(func(): SceneManager.change_scene("res://scenes/main_menu.tscn")); pv.add_child(b5)
-
-	# Settings panel
-	settings_panel = PanelContainer.new()
-	settings_panel.set_anchors_preset(Control.PRESET_CENTER)
-	settings_panel.custom_minimum_size = Vector2(400, 300)
-	settings_panel.visible = false
-	ui.add_child(settings_panel)
-	var sv = VBoxContainer.new()
-	settings_panel.add_child(sv)
-	var sl = Label.new(); sl.text="Settings"; sv.add_child(sl)
-	for name in ["Resolution Scale","Shadows","View Distance"]:
-		var h = HBoxContainer.new()
-		var l = Label.new(); l.text = name; h.add_child(l)
-		var sld = HSlider.new(); sld.min_value=0.5; sld.max_value=1.5; sld.value=1.0; h.add_child(sld)
-		sv.add_child(h)
-	var close = Button.new(); close.text="Close"; close.pressed.connect(func(): settings_panel.visible=false); sv.add_child(close)
-
-	# Ending panel
-	ending_panel = PanelContainer.new()
-	ending_panel.set_anchors_preset(Control.PRESET_FULL_RECT)
-	ending_panel.visible = false
-	ui.add_child(ending_panel)
-	var ev = VBoxContainer.new()
-	ending_panel.add_child(ev)
-	var el = Label.new(); el.text=""; el.name="EndingLabel"
-	ev.add_child(el)
-	var eb = Button.new(); eb.text="Return to Menu"; eb.pressed.connect(func(): SceneManager.change_scene("res://scenes/main_menu.tscn"))
-	ev.add_child(eb)
-
-func _update_mobile_layout() -> void:
-	var vp = get_viewport().get_visible_rect().size
-	mobile_joy_center = Vector2(120, vp.y - 120)
+func _unhandled_input(event: InputEvent) -> void:
+	if ending_active or rewinding:
+		return
+	if event.is_action_pressed("pause"):
+		if ui.call("any_modal_open") and ui.get("inspect_layer").visible:
+			close_inspect()
+		elif ui.get("dialogue_layer").visible:
+			return
+		else:
+			toggle_pause()
+		get_viewport().set_input_as_handled()
+		return
+	if modal != "" or GameState.paused:
+		if event.is_action_pressed("notebook") and modal == "notebook":
+			toggle_notebook()
+		elif event.is_action_pressed("evidence_board") and modal == "board":
+			toggle_board()
+		elif event.is_action_pressed("map") and modal == "map":
+			toggle_map()
+		return
+	if ui.get("inspect_layer").visible:
+		if event.is_action_pressed("interact"):
+			on_inspect_primary()
+		return
+	if dialogue_active:
+		if event.is_action_pressed("interact") or event.is_action_pressed("ui_accept"):
+			on_dialogue_advance()
+		return
+	if event.is_action_pressed("interact"):
+		on_interact_pressed()
+	elif event.is_action_pressed("vehicle"):
+		if driving_car != null:
+			exit_vehicle(driving_car)
+		elif best_vehicle != null:
+			enter_vehicle(best_vehicle, player)
+	elif event.is_action_pressed("notebook"):
+		toggle_notebook()
+	elif event.is_action_pressed("evidence_board"):
+		toggle_board()
+	elif event.is_action_pressed("map"):
+		toggle_map()
 
 func _input(event: InputEvent) -> void:
-	if GameState.input_locked or GameState.paused:
+	if not bool(ui.get("touch_mode")) or ending_active or rewinding or GameState.paused:
 		return
-	var vp = get_viewport().get_visible_rect().size
+	if modal != "" or dialogue_active or ui.get("inspect_layer").visible:
+		joystick_touch = -1
+		camera_touch = -1
+		return
+	var vp := get_viewport().get_visible_rect().size
 	if event is InputEventScreenTouch:
 		if event.pressed:
-			if event.position.x < vp.x * 0.5 and mobile_joy_touch == -1:
-				mobile_joy_touch = event.index
-			elif mobile_cam_touch == -1:
-				mobile_cam_touch = event.index
+			if joystick_touch == -1 and event.position.x < vp.x * 0.42 and event.position.y > vp.y * 0.32:
+				joystick_touch = event.index
+				var joy = ui.get("joystick")
+				joystick_center = joy.get_global_rect().get_center() if joy != null else Vector2(106, vp.y - 116)
+				_apply_joystick(event.position)
+			elif camera_touch == -1 and event.position.x > vp.x * 0.42 and event.position.y > 80 and event.position.y < vp.y - 220:
+				camera_touch = event.index
 		else:
-			if event.index == mobile_joy_touch:
-				mobile_joy_touch = -1
-				if player: player.set_mobile_joystick(Vector2.ZERO)
-			if event.index == mobile_cam_touch:
-				mobile_cam_touch = -1
+			if event.index == joystick_touch:
+				joystick_touch = -1
+				player.set_mobile_joystick(Vector2.ZERO)
+				ui.call("set_joystick", Vector2.ZERO, false)
+			if event.index == camera_touch:
+				camera_touch = -1
 	elif event is InputEventScreenDrag:
-		if event.index == mobile_joy_touch and player:
-			var v = event.position - mobile_joy_center
-			v = v.limit_length(mobile_joy_radius) / mobile_joy_radius
-			player.set_mobile_joystick(v)
-		elif event.index == mobile_cam_touch and player:
-			player.add_mobile_camera(event.relative)
+		if event.index == joystick_touch:
+			_apply_joystick(event.position)
+		elif event.index == camera_touch:
+			player.add_camera_delta(event.relative)
+
+func _apply_joystick(pos: Vector2) -> void:
+	var v: Vector2 = (pos - joystick_center) / 62.0
+	if v.length() > 1.0:
+		v = v.normalized()
+	if joystick_touch == -1:
+		v = Vector2.ZERO
+	player.set_mobile_joystick(v)
+	ui.call("set_joystick", v, joystick_touch != -1)
+
+func set_mobile_sprint(on: bool) -> void:
+	if player != null:
+		player.mobile_sprint = on
+
+# -------------------------------- process --------------------------------
 
 func _process(delta: float) -> void:
-	if GameState.paused or ending_active:
+	pulse_t += delta
+	if ending_active or rewinding:
 		return
-	if GameState.started and not dialogue_active:
-		GameState.time_minutes += delta * GameState.minutes_per_second
-	# update HUD
-	update_hud()
-	# time events
-	check_time_events()
-	# interaction prompt
-	if player and player.interaction_target:
-		prompt_label.text = "E: Interact"
-	else:
-		prompt_label.text = ""
-	# ending check
-	if GameState.ending == "" and GameState.time_minutes >= GameState.deadline_minutes:
-		GameState.ending = "B"
-	if GameState.ending != "" and not ending_active:
-		trigger_ending(GameState.ending)
-	# dialogue context refresh
+	var paused := GameState.paused or modal != ""
+	if paused:
+		return
+	# Clock runs while exploring grid and talking; it stops in menus.
+	GameState.time_minutes += delta * GameState.minutes_per_second
+	GameState.time_changed.emit(GameState.time_minutes)
+	# Weather, time and markers.
+	time_sync_timer -= delta
+	if time_sync_timer <= 0.0:
+		time_sync_timer = 0.4
+		_update_weather()
+		if world != null:
+			world.call("update_time", GameState.time_minutes)
+		GameState.current_district = GameState.district_at(player.global_position) if GameState.current_zone == "city" else str(GameState.place_for_zone(GameState.current_zone).get("district", "central"))
+	if world != null:
+		var rain = world.get("rain")
+		if rain != null:
+			rain.global_position = player.global_position + Vector3(0, 9, 0)
+		world.call("update_markers", GameState.current_zone, pulse_t)
+	# Time events.
+	_check_time_events()
+	# HUD + interaction prompt.
+	hud_timer -= delta
+	if hud_timer <= 0.0:
+		hud_timer = 0.15
+		_update_hud()
+	_update_interaction()
+	# Dialogue camera.
 	if dialogue_active:
-		pass
+		_update_dialogue_camera(delta)
+	# Deadline.
+	if not ending_active and GameState.time_minutes >= GameState.deadline_minutes:
+		var kind := "C" if (GameState.suspect == "gaku" and not GameState.valid_case()) else "B"
+		trigger_ending(kind)
 
-func update_hud() -> void:
-	var m = GameState.time_minutes
-	var hh = int(m / 60) % 24
-	var mm = int(m) % 60
-	time_label.text = "%02d:%02d" % [hh, mm]
-	district_label.text = GameState.current_district.capitalize()
-	# update current district based on player pos
-	if player:
-		var p = player.global_position
-		GameState.current_district = district_for(p)
-		GameState.current_zone = GameState.current_district
+func _update_weather(force: bool = false) -> void:
+	var m := fposmod(GameState.time_minutes, 1440.0)
+	var bucket := 0 if m < 720.0 else (1 if m < 1140.0 else 2)
+	if bucket == weather_bucket and not force:
+		return
+	weather_bucket = bucket
+	current_rain = [0.12, 0.62, 0.95][bucket]
+	if world != null:
+		world.call("set_rain", current_rain)
 
-func district_for(p: Vector3) -> String:
-	if p.x < -60: return "records"
-	if p.x > 60: return "transit"
-	if p.z > 60: return "residential"
-	if p.z < -60: return "industrial"
-	return "central"
-
-func check_time_events() -> void:
+func _check_time_events() -> void:
 	for e in GameState.time_events:
-		if not e.get("fired", false) and GameState.time_minutes >= float(e.minute):
-			e["fired"] = true
-			toast(str(e.get("title","")) + ": " + str(e.get("body","")))
+		var eid := str(e.get("id", ""))
+		if GameState.received_events.has(eid):
+			continue
+		if GameState.time_minutes < float(e.get("minute", 99999)):
+			continue
+		GameState.received_events[eid] = true
+		var tone := str(e.get("tone", "info"))
+		var title := str(e.get("title", "UPDATE"))
+		var body := str(e.get("body", ""))
+		ui.call("toast", title, body, "alert" if tone in ["warning", "dispatch"] else ("link" if tone == "lead" else tone))
+		GameState.record_timeline("%s: %s" % [title, body], "event")
+		if tone in ["warning", "dispatch"]:
+			AudioManager.play_sfx("alert")
+		GameState.save_to_disk()
 
-func toast(text: String) -> void:
-	toast_label.text = text
-	# clear after 4 sec via timer
-	var t = get_tree().create_timer(4.0)
-	t.timeout.connect(func(): if toast_label.text == text: toast_label.text = "")
+func current_objective() -> String:
+	if GameState.suspect == "gaku" and GameState.valid_case():
+		if not bool(GameState.flags.get("caseTransmitted", false)):
+			return "Transmit the case file from the evidence board (B)."
+		if not bool(GameState.flags.get("backupOrdered", false)):
+			return "Request tactical backup from the evidence board (B)."
+		return "Reach Pump Station 9 before Gaku moves Kayo."
+	if GameState.is_case_compromised():
+		return "The case file is compromised. Find another way to bring Kayo home."
+	for lead in GameState.leads:
+		var lid := str(lead.get("id", ""))
+		if _lead_done(lid):
+			continue
+		return str(lead.get("label", ""))
+	if GameState.suspect == "":
+		return "Review the evidence board (B) and decide who to name."
+	return "Keep building the case. Compare evidence to find contradictions."
 
-func toggle_notebook() -> void:
-	notebook_panel.visible = not notebook_panel.visible
-	if notebook_panel.visible:
-		refresh_notebook()
+func _lead_done(lead_id: String) -> bool:
+	match lead_id:
+		"lead_gaku": return bool(GameState.flags.get("met_gaku", false))
+		"lead_casefile": return GameState.evidence.get("kayo_case_file", {}).get("discovered", false)
+		"lead_annex": return GameState.evidence.get("access_log", {}).get("discovered", false)
+		"lead_kayo": return GameState.evidence.get("kayo_diary", {}).get("discovered", false) or GameState.evidence.get("kayo_calendar", {}).get("discovered", false)
+		"lead_airi": return GameState.evidence.get("van_photo", {}).get("discovered", false) or GameState.evidence.get("airi_statement", {}).get("discovered", false)
+		"lead_kenya": return GameState.evidence.get("transit_garage_log", {}).get("discovered", false) or GameState.evidence.get("van_signout", {}).get("discovered", false)
+		"lead_hiromi": return GameState.evidence.get("hiromi_statement", {}).get("discovered", false) or GameState.evidence.get("triage_record", {}).get("discovered", false)
+		"lead_sachiko": return GameState.evidence.get("sachiko_statement", {}).get("discovered", false) or GameState.evidence.get("harborlight_clipping", {}).get("discovered", false)
+		"lead_board": return GameState.links.size() >= 1
+		"lead_pump": return GameState.evidence.get("pump_holding_evidence", {}).get("discovered", false)
+	return false
 
-func toggle_evidence() -> void:
-	evidence_panel.visible = not evidence_panel.visible
-	if evidence_panel.visible:
-		refresh_evidence()
+func _update_hud(force: bool = false) -> void:
+	if ui == null:
+		return
+	var zone := GameState.current_zone
+	var loc := "Veyra · City Streets"
+	if zone != "city":
+		loc = str(GameState.place_for_zone(zone).get("name", zone))
+	else:
+		loc = str(GameState.district_def(GameState.current_district).get("name", "Central District"))
+	var dist := str(GameState.district_def(GameState.current_district).get("name", "Central District"))
+	ui.call("update_status", {
+		"clock": GameState.clock_label(),
+		"loop": GameState.display_loop(),
+		"deadline": GameState.deadline_label(),
+		"district": dist,
+		"location": loc,
+		"objective": "▸ " + current_objective(),
+		"minutes": GameState.time_minutes,
+	})
 
-func toggle_pause() -> void:
-	GameState.paused = not GameState.paused
-	pause_panel.visible = GameState.paused
+# ------------------------------ interaction ------------------------------
+
+func _update_interaction() -> void:
+	best_interactable = {}
+	best_npc = null
+	best_vehicle = null
+	if player == null or driving_car != null or dialogue_active or modal != "" or GameState.paused or ui.get("inspect_layer").visible:
+		ui.call("set_prompt", "")
+		return
+	var p: Vector3 = player.global_position
+	var zone := GameState.current_zone
+	# Named cast nearby.
+	var best_d := 3.1
+	for n in world.npcs:
+		var npc := n as Node3D
+		if npc == null or not npc.visible:
+			continue
+		if str(npc.get("slot_zone")) != zone:
+			continue
+		var d: float = npc.global_position.distance_to(p)
+		if d < best_d:
+			best_d = d
+			best_npc = npc
+	# Examine points, doors, exits, board.
+	var best_radius := 0.0
+	for it in world.interactables:
+		if str(it.get("zone", "")) != zone:
+			continue
+		var pos: Vector3 = it["pos"]
+		var d := Vector2(pos.x - p.x, pos.z - p.z).length()
+		if d <= float(it.get("radius", 2.0)):
+			if best_interactable.is_empty() or d < best_radius:
+				best_interactable = it
+				best_radius = d
+	# The closest thing to the player wins, so a witness standing beside a desk
+	# never blocks the object you are trying to examine.
+	if best_npc != null and (best_interactable.is_empty() or best_d <= best_radius):
+		best_interactable = {}
+		ui.call("set_prompt", "Talk to %s" % str(best_npc.get("short_name")), str(best_npc.get("slot_activity")), "E")
+		_update_interact_button("TALK")
+		return
+	best_npc = null
+	if not best_interactable.is_empty():
+		var kind := str(best_interactable.get("kind", ""))
+		if kind == "inspect":
+			var data: Dictionary = best_interactable.get("data", {})
+			var collected := _is_collected(data)
+			ui.call("set_prompt", ("Review — " if collected else "Inspect — ") + str(best_interactable.get("label", "")), str(data.get("subtitle", "")), "E")
+		else:
+			ui.call("set_prompt", str(best_interactable.get("label", "Interact")), "", "E")
+		_update_interact_button("USE")
+		return
+	# Vehicles.
+	if zone == "city":
+		for v in world.vehicles:
+			var car := v as Node3D
+			if car == null:
+				continue
+			if str(car.get("vehicle_id")) == "police_cruiser" or true:
+				var d: float = car.global_position.distance_to(p)
+				if d < 3.6:
+					best_vehicle = car
+					break
+	if best_vehicle != null:
+		ui.call("set_prompt", "Drive — %s" % str(best_vehicle.get("display_name")), "", "F")
+		_update_interact_button("DRIVE")
+		return
+	ui.call("set_prompt", "")
+	_update_interact_button("USE")
+
+func _update_interact_button(text: String) -> void:
+	if ui != null and ui.get("interact_btn") != null:
+		var b: Button = ui.get("interact_btn")
+		if not driving_car:
+			b.text = text
+		else:
+			b.text = "EXIT"
+
+func on_interact_pressed() -> void:
+	if ending_active or rewinding or GameState.paused:
+		return
+	if ui.get("inspect_layer").visible:
+		on_inspect_primary()
+		return
+	if dialogue_active:
+		on_dialogue_advance()
+		return
+	if modal != "":
+		return
+	if driving_car != null:
+		exit_vehicle(driving_car)
+		return
+	if best_npc != null:
+		start_dialogue(str(best_npc.get("npc_id")))
+		return
+	if not best_interactable.is_empty():
+		use_interactable(best_interactable)
+		return
+	if best_vehicle != null:
+		enter_vehicle(best_vehicle, player)
+
+func use_interactable(it: Dictionary) -> void:
+	var kind := str(it.get("kind", ""))
+	match kind:
+		"inspect":
+			open_inspect(it.get("data", {}))
+		"door":
+			enter_place(str(it.get("place_id", "")))
+		"exit":
+			exit_place()
+		"board":
+			toggle_board()
+
+# -------------------------------- inspect --------------------------------
+
+func _is_collected(data: Dictionary) -> bool:
+	var ev_id := str(data.get("evidence_id", ""))
+	var mem_id := str(data.get("memory_id", ""))
+	if ev_id != "":
+		return GameState.evidence.has(ev_id) and bool(GameState.evidence[ev_id].discovered)
+	if mem_id != "":
+		return GameState.archive_memory.has(mem_id)
+	return bool(GameState.flags.get("observed_" + str(data.get("id", "")), false))
+
+func _inspect_primary_label(data: Dictionary, collected: bool) -> String:
+	if collected:
+		return "Collected ✓"
+	var ev_id := str(data.get("evidence_id", ""))
+	var mem_id := str(data.get("memory_id", ""))
+	if ev_id != "":
+		return "Photograph & log evidence" if str(data.get("primary_kind", "")) == "photograph" else "Examine & log evidence"
+	if mem_id != "":
+		return "Observe & remember"
+	return "Record observation"
+
+func open_inspect(data: Dictionary) -> void:
+	if data.is_empty():
+		return
+	inspect_current = data
+	GameState.input_locked = true
+	var collected := _is_collected(data)
+	var status := ""
+	if collected:
+		if str(data.get("evidence_id", "")) != "":
+			status = "EVIDENCE LOGGED · " + str(data.get("title", ""))
+		elif str(data.get("memory_id", "")) != "":
+			status = "MEMORY RECORDED"
+		else:
+			status = "OBSERVATION RECORDED"
+	else:
+		status = "Not yet logged. Examine it to record what you see."
+	ui.call("show_inspect", data, collected, _inspect_primary_label(data, collected), status)
+	AudioManager.play_ui()
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	_update_cursor_keep_open()
+
+func _update_cursor_keep_open() -> void:
+	if not bool(ui.get("touch_mode")) and not OS.has_feature("mobile"):
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+
+func on_inspect_primary() -> void:
+	if inspect_current.is_empty():
+		return
+	if _is_collected(inspect_current):
+		return
+	var data := inspect_current
+	var ev_id := str(data.get("evidence_id", ""))
+	var mem_id := str(data.get("memory_id", ""))
+	var text := str(data.get("collect_text", ""))
+	if ev_id != "" and GameState.discover_evidence(ev_id):
+		var ev: Dictionary = GameState.evidence.get(ev_id, {})
+		ui.call("toast", "EVIDENCE LOGGED", str(ev.get("title", ev_id)), "evidence")
+		AudioManager.play_sfx("pickup")
+	if mem_id != "" and GameState.discover_memory(mem_id):
+		var mem: Dictionary = GameState.memories.get(mem_id, {})
+		if ev_id == "":
+			ui.call("toast", "MEMORY", str(mem.get("text", "")), "memory")
+		AudioManager.play_sfx("memory")
+	if ev_id == "" and mem_id == "":
+		GameState.flags["observed_" + str(data.get("id", ""))] = true
+		GameState.add_note(text, "my_notes")
+		ui.call("toast", "OBSERVATION RECORDED", "Added to My Notebook.", "info")
+		AudioManager.play_sfx("pickup")
+	if player != null and player.get("rig") != null:
+		player.get("rig").call("gesture", "reach")
+	AudioManager.play_ui()
+	ui.call("update_inspect", true, "EVIDENCE LOGGED · " + str(data.get("title", "")) if ev_id != "" else ("MEMORY RECORDED" if mem_id != "" else "OBSERVATION RECORDED"), _inspect_primary_label(data, true))
+	GameState.save_to_disk()
+
+func close_inspect() -> void:
+	ui.call("hide_inspect")
+	inspect_current = {}
+	on_modal_closed()
+
+func on_modal_closed() -> void:
+	if dialogue_active:
+		return
+	modal = ""
+	GameState.input_locked = false
+	_update_cursor()
+	_update_hud()
+
+# ------------------------------- dialogue --------------------------------
 
 func start_dialogue(npc_id: String) -> void:
-	if dialogue_active:
+	if dialogue_active or ending_active or rewinding:
 		return
-	current_npc = npc_id
+	dialogue_npc_id = npc_id
+	dialogue_npc = null
+	for n in world.npcs:
+		if str(n.get("npc_id")) == npc_id:
+			dialogue_npc = n
+			break
 	GameState.dialogue_context = GameState.build_dialogue_context()
-	current_tree = DialogueManager.get_dialogue_tree(npc_id, GameState.dialogue_context)
-	current_node_id = str(current_tree.get("start", "end"))
+	dialogue_tree = DialogueManager.get_dialogue_tree(npc_id, GameState.dialogue_context)
+	dialogue_node_id = str(dialogue_tree.get("start", "end"))
 	dialogue_active = true
-	dialogue_panel.visible = true
 	GameState.input_locked = true
-	show_dialogue_node()
+	ui.call("set_letterbox", true)
+	ui.call("set_prompt", "")
+	AudioManager.play_ui()
+	if dialogue_npc != null:
+		dialogue_npc.call("begin_talk", player)
+	if player != null and player.camera != null:
+		player.camera.current = false
+	cine_cam.current = true
+	_snap_dialogue_camera()
+	_show_dialogue_node()
 
-func show_dialogue_node() -> void:
-	var nodes = current_tree.get("nodes", {})
-	var node = nodes.get(current_node_id, {})
-	speaker_label.text = str(node.get("speaker", current_npc))
-	text_label.text = str(node.get("text", ""))
-	# apply effect
-	var eff = node.get("effect", null)
-	if typeof(eff) == TYPE_DICTIONARY:
-		apply_effect(eff)
-	# choices
-	for c in choices_box.get_children():
-		c.queue_free()
-	var choices = node.get("choices", [])
-	var visible_choices: Array = []
-	for ch in choices:
-		var cond = ch.get("cond", null)
-		if cond == null or DialogueManager.eval_cond(cond, GameState.build_dialogue_context()):
-			visible_choices.append(ch)
-	if visible_choices.is_empty():
-		if node.get("end", false):
-			var btn = Button.new()
-			btn.text = "End"
-			btn.pressed.connect(func(): end_dialogue())
-			choices_box.add_child(btn)
-		elif node.has("next"):
-			var btn = Button.new()
-			btn.text = "Continue"
-			btn.pressed.connect(func(): goto_node(str(node.get("next"))))
-			choices_box.add_child(btn)
-		else:
-			var btn = Button.new()
-			btn.text = "End"
-			btn.pressed.connect(func(): end_dialogue())
-			choices_box.add_child(btn)
-	else:
-		for ch in visible_choices:
-			var btn = Button.new()
-			btn.text = str(ch.get("text", "Continue"))
-			var next_id = str(ch.get("next", "end"))
-			btn.pressed.connect(func(): goto_node(next_id))
-			choices_box.add_child(btn)
+func _speaker_info(speaker_id: String) -> Array:
+	var c: Dictionary = GameState.characters.get(speaker_id, {})
+	return [str(c.get("name", speaker_id.capitalize())), str(c.get("role", ""))]
 
-func goto_node(id: String) -> void:
-	if id == "end":
+func _show_dialogue_node() -> void:
+	var nodes: Dictionary = dialogue_tree.get("nodes", {})
+	var node: Dictionary = nodes.get(dialogue_node_id, {})
+	if node.is_empty():
 		end_dialogue()
 		return
-	current_node_id = id
-	show_dialogue_node()
+	GameState.dialogue_context = GameState.build_dialogue_context()
+	var speaker_id := str(node.get("speaker", dialogue_npc_id))
+	dialogue_speaker_id = speaker_id
+	var info := _speaker_info(speaker_id)
+	if node.has("effect"):
+		GameState.apply_effect(node.get("effect"))
+	# Filter choices by their conditions.
+	dialogue_choices = []
+	var all_choices: Array = node.get("choices", [])
+	for ch in all_choices:
+		if ch.has("cond") and not DialogueManager.eval_cond(ch.get("cond"), GameState.dialogue_context):
+			continue
+		dialogue_choices.append(ch)
+	var can_continue: bool = not bool(node.get("end", false)) or dialogue_choices.is_empty()
+	if node.has("next"):
+		can_continue = true
+	if node.get("end", false) and dialogue_choices.is_empty():
+		can_continue = true
+	ui.call("show_dialogue", info[0], info[1], str(node.get("text", "")), dialogue_choices, can_continue)
+	# Performance: the speaker gestures, the listener rests.
+	if dialogue_npc != null:
+		if speaker_id == dialogue_npc_id:
+			dialogue_npc.call("speak_gesture")
+		else:
+			dialogue_npc.call("listen_pose")
+	if player != null and player.get("rig") != null and speaker_id == "satoru":
+		player.get("rig").call("gesture", "nod")
+
+func on_dialogue_advance() -> void:
+	if not dialogue_active:
+		return
+	if bool(ui.get("revealing")):
+		ui.call("finish_reveal")
+		return
+	if dialogue_choices.size() > 0:
+		return
+	var nodes: Dictionary = dialogue_tree.get("nodes", {})
+	var node: Dictionary = nodes.get(dialogue_node_id, {})
+	if node.has("next"):
+		goto_dialogue_node(str(node.get("next")))
+	else:
+		end_dialogue()
+
+func on_dialogue_choice(index: int) -> void:
+	if not dialogue_active or index < 0 or index >= dialogue_choices.size():
+		return
+	var ch: Dictionary = dialogue_choices[index]
+	var next_id := str(ch.get("next", "end"))
+	goto_dialogue_node(next_id)
+
+func goto_dialogue_node(id: String) -> void:
+	if id == "end" or id == "":
+		end_dialogue()
+		return
+	dialogue_node_id = id
+	_show_dialogue_node()
 
 func end_dialogue() -> void:
+	if not dialogue_active:
+		return
 	dialogue_active = false
-	dialogue_panel.visible = false
+	dialogue_choices = []
+	ui.call("hide_dialogue")
+	ui.call("set_letterbox", false)
+	if dialogue_npc != null:
+		dialogue_npc.call("end_talk")
+	dialogue_npc = null
+	if player != null:
+		if player.camera != null:
+			player.camera.current = true
+		if player.get("rig") != null:
+			player.get("rig").call("force_state", "idle", 0.25)
+	cine_cam.current = false
 	GameState.input_locked = false
-	current_tree = {}
-	current_node_id = ""
+	GameState.save_to_disk()
+	_update_cursor()
+	_update_hud()
 
-func apply_effect(eff: Dictionary) -> void:
-	for id in eff.get("evidence", []):
-		GameState.discover_evidence(str(id))
-	for id in eff.get("memory", []):
-		GameState.discover_memory(str(id))
-	var flags = eff.get("flags", {})
-	if typeof(flags) == TYPE_DICTIONARY:
-		for k in flags.keys():
-			GameState.set_flag(str(k), flags[k])
-	var trust = eff.get("trust", {})
-	if typeof(trust) == TYPE_DICTIONARY:
-		for k in trust.keys():
-			GameState.adjust_trust(str(k), int(trust[k]))
-	for n in eff.get("notifications", []):
-		toast(str(n))
+func _snap_dialogue_camera() -> void:
+	if dialogue_npc == null or player == null:
+		return
+	var cpos := _dialogue_cam_targets()
+	cine_cam.global_position = cpos[0]
+	cine_cam.look_at(cpos[1], Vector3.UP)
+
+func _dialogue_cam_targets() -> Array:
+	var focus_npc := dialogue_speaker_id == dialogue_npc_id or dialogue_speaker_id == ""
+	var target_node: Node3D = dialogue_npc if focus_npc and dialogue_npc != null else player
+	var other_node: Node3D = player if focus_npc else dialogue_npc
+	if target_node == null or other_node == null:
+		return [global_position + Vector3(0, 2, 3), global_position + Vector3(0, 1.4, 0)]
+	var tpos: Vector3 = target_node.global_position + Vector3(0, 1.42, 0)
+	var opos: Vector3 = other_node.global_position + Vector3(0, 1.5, 0)
+	var dir := tpos - opos
+	dir.y = 0.0
+	if dir.length() < 0.05:
+		dir = Vector3(0, 0, -1)
+	dir = dir.normalized()
+	var side := Vector3(-dir.z, 0, dir.x)
+	var cam_pos := opos - dir * 1.25 + side * 0.72 + Vector3(0, 0.12, 0)
+	var look_pos := tpos + Vector3(0, 0.02, 0)
+	return [cam_pos, look_pos, side]
+
+func _update_dialogue_camera(delta: float) -> void:
+	if dialogue_npc == null or player == null:
+		return
+	if bool(ui.get("revealing")):
+		pass
+	var t := _dialogue_cam_targets()
+	if t.size() < 2:
+		return
+	var want_pos: Vector3 = t[0]
+	var look_pos: Vector3 = t[1]
+	var k: float = clamp(delta * 3.4, 0.0, 1.0)
+	cine_cam.global_position = cine_cam.global_position.lerp(want_pos, k)
+	var cur_rot := cine_cam.global_transform.basis.get_rotation_quaternion()
+	var want_basis := Transform3D().looking_at(look_pos - cine_cam.global_position, Vector3.UP).basis
+	var want_rot := want_basis.get_rotation_quaternion()
+	cine_cam.global_transform.basis = Basis(cur_rot.slerp(want_rot, k))
+
+# --------------------------------- modals --------------------------------
+
+func toggle_notebook() -> void:
+	if dialogue_active or ending_active or rewinding or GameState.paused:
+		return
+	_toggle_modal("notebook", "notebook_ui")
+
+func toggle_board() -> void:
+	if dialogue_active or ending_active or rewinding or GameState.paused:
+		return
+	_toggle_modal("board", "board_ui")
+
+func toggle_map() -> void:
+	if dialogue_active or ending_active or rewinding or GameState.paused:
+		return
+	_toggle_modal("map", "map_ui")
+
+func _toggle_modal(which: String, panel_prop: String) -> void:
+	AudioManager.play_ui()
+	if modal == which:
+		var p = ui.get(panel_prop)
+		p.call("close_" + which)
+		return
+	# Close any other modal first.
+	if modal != "":
+		var other = ui.get(_panel_prop_for(modal))
+		if other != null:
+			other.visible = false
+	modal = which
+	GameState.input_locked = true
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	var panel = ui.get(panel_prop)
+	if which == "notebook":
+		panel.call("open_notebook")
+	elif which == "board":
+		panel.call("open_board")
+	elif which == "map":
+		panel.call("open_map")
+
+func _panel_prop_for(which: String) -> String:
+	match which:
+		"notebook": return "notebook_ui"
+		"board": return "board_ui"
+		"map": return "map_ui"
+	return ""
+
+# --------------------------------- pause ---------------------------------
+
+func toggle_pause() -> void:
+	if ending_active or rewinding or dialogue_active:
+		return
+	GameState.paused = not GameState.paused
+	if GameState.paused:
+		ui.call("open_pause")
+		GameState.input_locked = true
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	else:
+		ui.call("close_pause")
+		GameState.input_locked = false
+		modal = ""
+		_update_cursor()
+		GameState.save_to_disk()
+	AudioManager.play_ui()
+
+func save_game() -> void:
+	var ok: bool = GameState.save_to_disk()
+	if ok:
+		ui.call("toast", "SAVED", "Shift saved. Notebook and memories are kept.", "info")
+	else:
+		ui.call("toast", "SAVE FAILED", "Could not write the save file.", "alert")
+
+func load_game() -> void:
+	if not SaveManager.has_save():
+		ui.call("toast", "NO SAVE", "No saved shift found.", "alert")
+		return
+	if SaveManager.load():
+		GameState.paused = false
+		GameState.input_locked = false
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+		SceneManager.change_scene("res://scenes/game.tscn")
+	else:
+		ui.call("toast", "LOAD FAILED", "The save file could not be read.", "alert")
+
+func quit_to_menu() -> void:
+	GameState.save_to_disk()
+	GameState.paused = false
+	GameState.input_locked = false
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	AudioManager.stop_all()
+	SceneManager.change_scene("res://scenes/main_menu.tscn")
+
+func restart_new_game() -> void:
+	GameState.reset_for_new_game(false)
+	GameState.paused = false
+	GameState.input_locked = false
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	AudioManager.stop_all()
+	SceneManager.change_scene("res://scenes/game.tscn")
+
+# --------------------------------- zones ---------------------------------
+
+func enter_place(place_id: String) -> void:
+	if transitioning or place_id == "":
+		return
+	var place: Dictionary = GameState.place_def(place_id)
+	if place.is_empty():
+		return
+	transitioning = true
+	GameState.input_locked = true
+	ui.call("set_prompt", "")
+	await ui.call("fade_to", 1.0, 0.22)
+	var zone := str(place.get("zone", place_id))
+	GameState.current_zone = zone
+	world.call("set_zone", zone)
+	var sp: Dictionary = world.spawns.get(zone, {"pos": Vector3(8, 0.1, 8), "facing": 0.0})
+	player.place_at(sp["pos"], float(sp["facing"]))
+	AudioManager.play_sfx("door")
+	AudioManager.play_ambient("harbour" if zone == "pump" else "interior")
+	if zone == "pump":
+		AudioManager.play_music("tension")
+	else:
+		AudioManager.play_music("explore")
+	GameState.record_timeline("Entered " + str(place.get("name", zone)) + ".", "event")
+	await ui.call("fade_to", 0.0, 0.28)
+	transitioning = false
+	GameState.input_locked = false
+	GameState.save_to_disk()
+	_update_hud()
+	_check_pump_rules()
+
+func exit_place() -> void:
+	if transitioning:
+		return
+	var zone := GameState.current_zone
+	if zone == "city":
+		return
+	var place: Dictionary = GameState.place_for_zone(zone)
+	if place.is_empty():
+		return
+	transitioning = true
+	GameState.input_locked = true
+	ui.call("set_prompt", "")
+	await ui.call("fade_to", 1.0, 0.22)
+	GameState.current_zone = "city"
+	world.call("set_zone", "city")
+	var door: Dictionary = place.get("door", {})
+	var side: float = float(EXIT_SIDE.get(zone, -1.0))
+	var out_pos := Vector3(float(door.get("x", 0)), 0.12, float(door.get("z", 0)) + 2.6 * side)
+	player.place_at(out_pos, PI if side < 0.0 else 0.0)
+	AudioManager.play_sfx("door")
+	AudioManager.play_ambient("rain")
+	AudioManager.play_music("explore")
+	await ui.call("fade_to", 0.0, 0.28)
+	transitioning = false
+	GameState.input_locked = false
+	GameState.save_to_disk()
+	_update_hud()
+
+func _check_pump_rules() -> void:
+	if GameState.current_zone != "pump" or ending_active or rewinding:
+		return
+	if GameState.valid_case() and bool(GameState.flags.get("backupOrdered", false)):
+		trigger_ending("A")
+		return
+	if GameState.time_minutes >= 1170.0 and GameState.time_minutes < 1350.0:
+		die_at_pump()
+
+# ------------------------------- vehicles --------------------------------
+
+func enter_vehicle(car: Node3D, _p: Node) -> void:
+	if driving_car != null or GameState.current_zone != "city":
+		return
+	driving_car = car
+	car.call("enter", player)
+	player.set_driving(true)
+	ui.call("set_prompt", "")
+	GameState.input_locked = false
+	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+	AudioManager.play_ui()
+	if bool(ui.get("touch_mode")):
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+
+func exit_vehicle(car: Node3D) -> void:
+	if driving_car == null:
+		return
+	driving_car = null
+	car.call("exit")
+	player.leave_vehicle(car)
+	AudioManager.play_ui()
+	_update_cursor()
+
+# ------------------------------ loop & endings ---------------------------
+
+func die_at_pump() -> void:
+	if rewinding or ending_active:
+		return
+	rewinding = true
+	GameState.input_locked = true
+	ui.call("set_prompt", "")
+	GameState.discover_memory("m_loop_death")
+	AudioManager.play_sfx("rewind")
+	AudioManager.play_music("none")
+	if player != null and player.get("rig") != null:
+		player.get("rig").call("die")
+	ui.call("show_rewind", "The chain bites through the dark. Gaku Yashiro was waiting at Pump Station 9.\n\nYou died. The night folds back on itself — 08:00, the same rain, the same desk.\n\nYour notebook and memories cross the gap. Everything you logged as evidence in this loop is gone.", GameState.loop_count + 2)
+	AudioManager.play_sfx("rewind")
+	var timer := Timer.new()
+	timer.one_shot = true
+	timer.wait_time = REWIND_SECONDS
+	add_child(timer)
+	timer.timeout.connect(_on_rewind_timeout)
+	timer.start()
+
+func _on_rewind_timeout() -> void:
+	if rewinding:
+		finish_rewind()
+
+func skip_rewind() -> void:
+	if rewinding:
+		finish_rewind()
+
+func finish_rewind() -> void:
+	if not rewinding:
+		return
+	rewinding = false
+	GameState.rewind()
+	GameState.current_zone = "city"
+	world.call("set_zone", "city")
+	world.call("set_rain", 0.12)
+	weather_bucket = -1
+	player.set_driving(false)
+	player.place_at(Vector3(float(GameState.player_start.get("x", 8)), 0.12, float(GameState.player_start.get("z", 7))), PI)
+	AudioManager.play_music("explore")
+	AudioManager.play_ambient("rain")
+	ui.call("hide_rewind")
+	ui.call("set_letterbox", false)
+	GameState.input_locked = false
+	_update_cursor()
+	ui.call("toast", "REWIND COMPLETE", "Loop %d. 08:00. Your notebook and memories survived. Physical evidence from the last loop is gone — but you remember where it was." % GameState.display_loop(), "memory")
+	GameState.save_to_disk()
+	_update_hud()
 
 func trigger_ending(id: String) -> void:
+	if ending_active:
+		return
 	ending_active = true
-	GameState.paused = true
-	ending_panel.visible = true
-	var lbl = ending_panel.get_node("VBoxContainer/EndingLabel") if false else null
-	# find label
-	for child in ending_panel.get_children():
-		if child is VBoxContainer:
-			for c in child.get_children():
-				if c is Label:
-					c.text = ending_text(id)
-	AudioManager.play_loop_reset()
+	GameState.ending = id
+	GameState.ending_reached.emit(id)
+	GameState.input_locked = true
+	if driving_car != null:
+		exit_vehicle(driving_car)
+	ui.call("set_prompt", "")
+	AudioManager.play_sfx("ending")
+	AudioManager.play_music("ending")
+	var end: Dictionary = GameState.endings.get(id, {})
+	var paragraphs: Array = end.get("paragraphs", [])
+	var stats := "LOOP %d   ·   EVIDENCE %d   ·   LINKS %d   ·   CLOCK %s" % [GameState.display_loop(), GameState.discovered_evidence_ids().size(), GameState.links.size(), GameState.clock_label()]
+	GameState.record_timeline("ENDING %s — %s" % [id, str(end.get("title", ""))], "event")
+	ui.call("set_hud_visible", false)
+	ui.call("show_ending", str(end.get("kicker", "ENDING " + id)), str(end.get("title", "The End")), paragraphs, stats)
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	GameState.save_to_disk()
 
 func ending_text(id: String) -> String:
-	match id:
-		"A": return "Ending A: True Resolution. You proved Gaku's guilt."
-		"B": return "Ending B: Frame-up. Gaku frames Satoru. Life sentence."
-		"C": return "Ending C: Partial Truth. The case remains incomplete."
-		_: return "Ending."
-
-func build_notebook_ui(panel: Control) -> void:
-	var tabs = TabContainer.new()
-	tabs.custom_minimum_size = Vector2(680, 480)
-	panel.add_child(tabs)
-	# My Notes
-	var mynotes = VBoxContainer.new()
-	mynotes.name = "My Notes"
-	tabs.add_child(mynotes)
-	var input = LineEdit.new()
-	input.placeholder_text = "Write a note..."
-	mynotes.add_child(input)
-	var addbtn = Button.new()
-	addbtn.text = "Add Note"
-	addbtn.pressed.connect(func():
-		GameState.add_note(input.text, "my_notes")
-		input.text = ""
-		refresh_notebook()
-	)
-	mynotes.add_child(addbtn)
-	var scroll = ScrollContainer.new()
-	scroll.custom_minimum_size = Vector2(660, 380)
-	mynotes.add_child(scroll)
-	var list = VBoxContainer.new()
-	list.name = "NotesList"
-	scroll.add_child(list)
-	# People
-	var people = VBoxContainer.new()
-	people.name = "People"
-	tabs.add_child(people)
-	var pscroll = ScrollContainer.new(); pscroll.custom_minimum_size = Vector2(660,480); people.add_child(pscroll)
-	var plist = VBoxContainer.new(); plist.name="PeopleList"; pscroll.add_child(plist)
-	# Timeline
-	var timeline = VBoxContainer.new(); timeline.name="Timeline"; tabs.add_child(timeline)
-	var tscroll = ScrollContainer.new(); tscroll.custom_minimum_size=Vector2(660,480); timeline.add_child(tscroll)
-	var tlist = VBoxContainer.new(); tlist.name="TimelineList"; tscroll.add_child(tlist)
-	# Questions
-	var questions = VBoxContainer.new(); questions.name="Questions"; tabs.add_child(questions)
-	var qscroll = ScrollContainer.new(); qscroll.custom_minimum_size=Vector2(660,480); questions.add_child(qscroll)
-	var qlist = VBoxContainer.new(); qlist.name="QuestionsList"; qscroll.add_child(qlist)
-	# Pinned
-	var pinned = VBoxContainer.new(); pinned.name="Pinned Notes"; tabs.add_child(pinned)
-	var pinscroll = ScrollContainer.new(); pinscroll.custom_minimum_size=Vector2(660,480); pinned.add_child(pinscroll)
-	var pinlist = VBoxContainer.new(); pinlist.name="PinnedList"; pinscroll.add_child(pinlist)
-
-func refresh_notebook() -> void:
-	# My Notes list
-	var panel = notebook_panel
-	var tabs = panel.get_child(0) as TabContainer
-	# find list nodes by name recursively
-	var notes_list = find_child_by_name(tabs, "NotesList")
-	if notes_list:
-		for c in notes_list.get_children(): c.queue_free()
-		for n in GameState.notebook.get("my_notes", []):
-			var l = Label.new()
-			l.text = "- " + str(n.get("text",""))
-			l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-			notes_list.add_child(l)
-	var people_list = find_child_by_name(tabs, "PeopleList")
-	if people_list:
-		for c in people_list.get_children(): c.queue_free()
-		for id in GameState.characters.keys():
-			var c = GameState.characters[id]
-			var l = Label.new()
-			l.text = str(c.get("name",id)) + " | trust: " + str(GameState.trust.get(id,0))
-			people_list.add_child(l)
-	var timeline_list = find_child_by_name(tabs, "TimelineList")
-	if timeline_list:
-		for c in timeline_list.get_children(): c.queue_free()
-		var evs = []
-		for id in GameState.evidence.keys():
-			if GameState.evidence[id].discovered:
-				evs.append(GameState.evidence[id])
-		evs.sort_custom(func(a,b): return a.discovered_at < b.discovered_at)
-		for e in evs:
-			var l = Label.new()
-			l.text = "%02d:%02d - %s" % [int(e.discovered_at/60)%24, int(e.discovered_at)%60, e.title]
-			timeline_list.add_child(l)
-	var questions_list = find_child_by_name(tabs, "QuestionsList")
-	if questions_list:
-		for c in questions_list.get_children(): c.queue_free()
-		for q in GameState.leads:
-			var l = Label.new()
-			l.text = "- " + str(q.get("title","")) + ": " + str(q.get("body",""))
-			l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-			questions_list.add_child(l)
-	var pinned_list = find_child_by_name(tabs, "PinnedList")
-	if pinned_list:
-		for c in pinned_list.get_children(): c.queue_free()
-		for n in GameState.notebook.get("pinned", []):
-			var l = Label.new()
-			l.text = "- " + str(n.get("text",""))
-			pinned_list.add_child(l)
-
-func find_child_by_name(node: Node, name: String) -> Node:
-	if node.name == name:
-		return node
-	for c in node.get_children():
-		var r = find_child_by_name(c, name)
-		if r: return r
-	return null
-
-func build_evidence_ui(panel: Control) -> void:
-	var vbox = VBoxContainer.new()
-	panel.add_child(vbox)
-	var title = Label.new(); title.text = "Evidence Board"; vbox.add_child(title)
-	var scroll = ScrollContainer.new(); scroll.custom_minimum_size = Vector2(680,460); vbox.add_child(scroll)
-	var list = VBoxContainer.new(); list.name = "EvidenceList"; scroll.add_child(list)
-
-func refresh_evidence() -> void:
-	var list = find_child_by_name(evidence_panel, "EvidenceList")
-	if not list: return
-	for c in list.get_children(): c.queue_free()
-	for id in GameState.evidence.keys():
-		var e = GameState.evidence[id]
-		if not e.discovered: continue
-		var l = Label.new()
-		l.text = str(e.title) + " [" + str(e.reliability) + "]"
-		list.add_child(l)
-		var s = Label.new()
-		s.text = "   " + str(e.summary)
-		s.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-		list.add_child(s)
-	# connections
-	var conn = Label.new()
-	conn.text = "Links: " + str(GameState.link_rules.size())
-	list.add_child(conn)
-
-func show_pickup(id: String) -> void:
-	var e = GameState.evidence.get(id, {})
-	toast("Evidence: " + str(e.get("title", id)))
-func _on_time_changed(_m: float) -> void:
-	pass
+	var e: Dictionary = GameState.endings.get(id, {})
+	return str(e.get("title", "The End"))
