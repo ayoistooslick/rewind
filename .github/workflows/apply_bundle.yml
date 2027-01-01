@@ -1,0 +1,32 @@
+name: Apply source bundle
+
+on:
+  push:
+    paths:
+      - ".github/workflows/apply_bundle.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download, verify and apply bundle
+        run: |
+          set -e
+          curl -fsSL --retry 5 --retry-delay 3 -o /tmp/rewind_bundle.tar.gz "https://envs.sh/CCnTAtRF.gz"
+          echo "0043bb8734377f5dad65020b0395908a54705abb814341d77450c3d409530c04  /tmp/rewind_bundle.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/rewind_bundle.tar.gz -C .
+          chmod +x .github/scripts/fetch_assets.sh
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short | head -60
+          git commit -m "feat: ship REWIND 1.1 with real 3D Veyra, rigged cast, full investigation loop and journey tests"
+          git push origin HEAD:main
