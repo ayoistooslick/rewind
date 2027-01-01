@@ -71,7 +71,7 @@ func _ready() -> void:
 	# Place the detective according to the current zone.
 	var zone := GameState.current_zone
 	if zone == "city":
-		player.place_at(GameState.player_position if GameState.player_position.length() > 0.1 else Vector3(8, 0.1, 8), PI)
+		player.place_at(GameState.player_position if GameState.player_position.length() > 0.1 else Vector3(float(GameState.player_start.get("x", 8)), 0.12, float(GameState.player_start.get("z", 7))), PI)
 		world.set_zone("city")
 	else:
 		var sp: Dictionary = world.spawns.get(zone, {"pos": Vector3(8, 0.1, 8), "facing": 0.0})

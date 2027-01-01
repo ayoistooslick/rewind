@@ -1,40 +1,54 @@
-# REWIND
+# REWIND v1.1.0 — rewind till you lose your mind
 
-*Rewind till you lose your mind.*
+The Godot 4.8 build of REWIND is now the complete detective thriller, not a prototype.
 
-A 3D detective thriller built with Godot 4.8. Investigate the disappearance of a records analyst in the coastal city of Veyra. You have 24 in-game hours, equal to 10 real minutes, to build a case that holds up.
+## What is in this release
+
+**A real 3D Veyra.** Five districts, eight landmark buildings (Police HQ, Halcyon Café & Print, Kayo's apartment block, Sachiko's house, Records Annex, Veyra Medical Centre, Central Station, Pump Station 9), surrounding architecture, roads, harbour, hills, trees, lamps, street furniture, a day/night cycle and procedural rain.
+
+**Real characters.** Eight rigged Quaternius character GLBs, the full named cast plus 19 residents, with locomotion/animation states, head look-at, gestures and death poses. No capsules in the finished cast.
+
+**Eight explorable interiors** you can walk around and inspect.
+
+**The complete investigation loop.** Inspect and photograph evidence, interview witnesses through branching conditional dialogue, compare evidence on the board (only real contradictions and links are recognised), name a suspect, transmit the case, order backup, and take Pump Station 9.
+
+**Notebook that matters.** My Notes, People, Timeline, Questions, Pinned Notes. Your personal notes and memories survive loops, saves and restarts while physical evidence resets.
+
+**Time loop and three endings.**
+- **A — She Comes Home:** valid case against Gaku Yashiro (3+ core links, 3 different record sources, a contradiction, the pump-room evidence), case accepted, backup ordered, then enter the pump room.
+- **B — The Frame-Up:** the 08:00 deadline arrives, or you transmit an unsupported case against someone other than Gaku.
+- **C — Partial Truth:** you name Gaku without enough proof to hold him.
+
+**Persistence.** Quick save/continue, settings saved, notebook archived and merged on load. Offline play.
+
+**Controls.** Keyboard + mouse, gamepad, and touch (joystick, drag look, sprint, interact, board, notes, map, pause). Android is landscape.
 
 ## Downloads
 
-| File | Platform | Notes |
-| --- | --- | --- |
-| `REWIND-Windows-x86_64.zip` | Windows 10/11 x86_64 | Unzip, then run `REWIND-Windows-x86_64.exe`. The `.pck` file must stay next to the `.exe`. |
-| `REWIND-Android.apk` | Android 7.0+ (arm64-v8a, x86_64) | Debug-signed build. Enable installation from unknown sources. |
-| `REWIND-Web.zip` | Modern browsers (WebGL 2) | Compatibility renderer. Serve the folder over HTTP (for example `python3 -m http.server`). |
-| `SHA256SUMS.txt` | All | Verify with `sha256sum -c SHA256SUMS.txt`. |
+- `REWIND-Android.apk` — Android, debug-signed, landscape
+- `REWIND-Windows-x86_64.zip` — Windows x86_64 (exe + pck)
+- `REWIND-Web.zip` — Godot Web export; serve over HTTP(S), cross-origin isolation headers recommended
+- `SHA256SUMS.txt` — checksums for the three packages
 
-## Controls
+Assets (character models and fonts) are fetched from pinned public URLs during CI and verified to be inside the exported packages; the repo stores only source, data and docs.
 
-### Windows
-- `W A S D`: move
-- Mouse: camera
-- `Shift`: sprint
-- `Space`: jump
-- `E`: interact
-- `Tab`: notebook
-- `B`: evidence board
-- `Esc`: pause and save/load
+## Verified for this release
 
-### Android
-- Left side of screen: virtual joystick
-- Right side of screen: camera drag
-- On-screen buttons: interact, notebook, evidence board, pause
+- Godot 4.8 import and script load in CI.
+- Logic tests: **69 assertions, 0 failures** (story data, dialogue graph, all evidence reachable, links/contradictions, valid case, all endings, save/load, archive merge, rewind persistence, deadline).
+- End-to-end journey test on the real `game.tscn`: **0 failures** (new game, HQ entry, inspect evidence + calendar memory, full Gaku dialogue with cinematic camera, notebook tabs and note rows, board compare with false-link guard and a real contradiction, map, pause/save, exit to city, Annex entry and inspect, valid case, backup, Pump Station 9 Ending A, death and rewind with persistent notes, deadline Ending B, Ending C, continue from save).
+- Windows, Web and Android packages built and validated by CI; PCK checks confirm story data, character models and fonts are packaged.
+- Web build smoke-tested in Chromium: menu, new game, 3D world, player model, HUD, walking, door prompt and settings were observed working.
 
-## Install notes
-- The game runs fully offline. No account and no server are needed.
-- Saves and notebook notes are stored in the Godot user data folder.
-- The Android build uses the standard Android debug keystore. It is not a production-signed release.
+## Not verified / known limitations
 
-## Known limits
-- The Windows and Android builds are exported but not benchmarked on target hardware in CI.
-- The web export uses threads; host it with COOP/COEP headers if the browser blocks shared memory.
+- **Android was not run on a physical device or emulator.** The APK is built and package-validated, and touch controls are implemented, but real-device behaviour and performance are untested. No FPS numbers are claimed.
+- No performance measurement on any target hardware.
+- Automated mouse clicking and full UI click-through in the Web preview were not possible from the cloud test harness; those systems are covered by the engine-level journey test instead.
+- Character models have no facial blendshape rig; expression is via head look-at, gestures, poses and camera framing. IK is procedural look-at/nod/reach, not a full solver.
+- Geometry is procedurally generated and vertex-coloured rather than photo-textured; interiors are furnished primitives.
+- Vehicles are arcade physics.
+
+Full details: [README.md](https://github.com/ayoistooslick/rewind/blob/main/README.md) and [docs/QA.md](https://github.com/ayoistooslick/rewind/blob/main/docs/QA.md).
+
+Checksums are in `SHA256SUMS.txt`. Verify with `sha256sum -c SHA256SUMS.txt`.

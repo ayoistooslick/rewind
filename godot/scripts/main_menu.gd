@@ -7,6 +7,7 @@ const UIKit = preload("res://scripts/ui/ui_kit.gd")
 
 var ui_root: Control
 var continue_btn: Button
+var new_game_btn: Button
 var status_label: Label
 var settings_panel: PanelContainer
 var credits_panel: PanelContainer
@@ -149,10 +150,10 @@ func _build_ui() -> void:
 	var gap := Control.new()
 	gap.custom_minimum_size = Vector2(0, 16)
 	v.add_child(gap)
-	var new_btn := UIKit.button("NEW GAME", true, 54)
-	new_btn.custom_minimum_size = Vector2(360, 54)
-	new_btn.pressed.connect(_on_new_game)
-	v.add_child(new_btn)
+	new_game_btn = UIKit.button("NEW GAME", true, 54)
+	new_game_btn.custom_minimum_size = Vector2(360, 54)
+	new_game_btn.pressed.connect(_on_new_game)
+	v.add_child(new_game_btn)
 	continue_btn = UIKit.button("CONTINUE", false, 50)
 	continue_btn.custom_minimum_size = Vector2(360, 50)
 	continue_btn.pressed.connect(_on_continue)
@@ -181,6 +182,19 @@ func _build_ui() -> void:
 	_refresh_save_state()
 	_build_settings_panel(layer)
 	_build_credits_panel(layer)
+	if new_game_btn != null:
+		new_game_btn.grab_focus()
+
+func _unhandled_input(event: InputEvent) -> void:
+	if event.is_action_pressed("ui_cancel"):
+		if settings_panel != null and settings_panel.visible:
+			settings_panel.visible = false
+			new_game_btn.grab_focus()
+			get_viewport().set_input_as_handled()
+		elif credits_panel != null and credits_panel.visible:
+			credits_panel.visible = false
+			new_game_btn.grab_focus()
+			get_viewport().set_input_as_handled()
 
 func _refresh_save_state() -> void:
 	var has := SaveManager.has_save()
