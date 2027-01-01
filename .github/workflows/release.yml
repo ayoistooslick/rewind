@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
+      - "v*"
   workflow_dispatch:
 
 permissions:
@@ -12,55 +12,108 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Java
+      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: "17"
 
-      - name: Install Godot
+      - name: Cache Godot binary and export templates
+        uses: actions/cache@v4
+        with:
+          path: |
+            godot-bin
+            ~/.local/share/godot/export_templates
+          key: godot-4.8-stable-toolchain-v1
+
+      - name: Install Godot 4.8 stable
         run: |
-          wget -q https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_linux.x86_64.zip
-          unzip -q Godot_v4.8-stable_linux.x86_64.zip
-          chmod +x Godot_v4.8-stable_linux.x86_64
-          echo "$PWD" >> $GITHUB_PATH
-          wget -q https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_export_templates.tpz
-          mkdir -p "$HOME/.local/share/godot/export_templates/4.8.stable"
-          unzip -q -o Godot_v4.8-stable_export_templates.tpz -d "$HOME/.local/share/godot/export_templates/4.8.stable"
+          set -e
+          mkdir -p godot-bin
+          if [ ! -x godot-bin/Godot_v4.8-stable_linux.x86_64 ]; then
+            wget -q https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_linux.x86_64.zip
+            unzip -q -o Godot_v4.8-stable_linux.x86_64.zip -d godot-bin
+            chmod +x godot-bin/Godot_v4.8-stable_linux.x86_64
+          fi
+          echo "$PWD/godot-bin" >> "$GITHUB_PATH"
+          TEMPLATES="$HOME/.local/share/godot/export_templates/4.8.stable"
+          if [ ! -f "$TEMPLATES/version.txt" ]; then
+            wget -q https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_export_templates.tpz
+            rm -rf /tmp/godot_templates && mkdir -p /tmp/godot_templates "$TEMPLATES"
+            unzip -q -o Godot_v4.8-stable_export_templates.tpz -d /tmp/godot_templates
+            cp -r /tmp/godot_templates/templates/. "$TEMPLATES/"
+          fi
+          rm -f Godot_v4.8-stable_linux.x86_64.zip Godot_v4.8-stable_export_templates.tpz
 
       - name: Import and test
         run: |
-          ./Godot_v4.8-stable_linux.x86_64 --headless --path godot --import
-          ./Godot_v4.8-stable_linux.x86_64 --headless --path godot res://tests/test_scene.tscn
+          set -e
+          Godot_v4.8-stable_linux.x86_64 --headless --path godot --import
+          Godot_v4.8-stable_linux.x86_64 --headless --path godot res://tests/test_scene.tscn
 
       - name: Generate debug keystore
         run: |
+          set -e
           cd godot
-          keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
+          fi
 
-      - name: Export
+      - name: Export and package
         run: |
-          ./Godot_v4.8-stable_linux.x86_64 --headless --path godot --export-release "Windows Desktop" godot/build/REWIND-Windows-x86_64.exe
-          ./Godot_v4.8-stable_linux.x86_64 --headless --path godot --export-release "Web" godot/build/REWIND-Web.html
-          export ANDROID_HOME="$ANDROID_SDK_ROOT"
-          ./Godot_v4.8-stable_linux.x86_64 --headless --path godot --export-debug "Android" godot/build/REWIND-Android.apk
+          set -e
+          mkdir -p godot/build
+          Godot_v4.8-stable_linux.x86_64 --headless --path godot --export-release "Windows Desktop" build/REWIND-Windows-x86_64.exe
+          Godot_v4.8-stable_linux.x86_64 --headless --path godot --export-release "Web" build/REWIND-Web.html
+          export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          Godot_v4.8-stable_linux.x86_64 --headless --path godot --export-debug "Android" build/REWIND-Android.apk
           cd godot/build
-          zip REWIND-Windows-x86_64.zip REWIND-Windows-x86_64.exe REWIND-Windows-x86_64.pck
-          zip -r REWIND-Web.zip REWIND-Web.*
+          rm -f REWIND-Windows-x86_64.zip REWIND-Web.zip
+          zip -q REWIND-Windows-x86_64.zip REWIND-Windows-x86_64.exe REWIND-Windows-x86_64.pck
+          zip -q -r REWIND-Web.zip REWIND-Web.*
           sha256sum REWIND-Android.apk REWIND-Windows-x86_64.zip REWIND-Web.zip > SHA256SUMS.txt
+          ls -l
 
-      - name: Create release
+      - name: Validate release artifacts
+        run: |
+          set -e
+          cd godot/build
+          test -s REWIND-Android.apk
+          test -s REWIND-Windows-x86_64.zip
+          test -s REWIND-Web.zip
+          test -s SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          unzip -l REWIND-Android.apk | grep -q "AndroidManifest.xml"
+          unzip -l REWIND-Android.apk | grep -q "classes.dex"
+          unzip -l REWIND-Windows-x86_64.zip | grep -q "REWIND-Windows-x86_64.exe"
+          unzip -l REWIND-Web.zip | grep -q "REWIND-Web.html"
+          grep -aq "game_data.part00.dat" REWIND-Windows-x86_64.pck
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -e
           gh release create "${{ github.ref_name }}" \
             godot/build/REWIND-Android.apk \
             godot/build/REWIND-Windows-x86_64.zip \
             godot/build/REWIND-Web.zip \
             godot/build/SHA256SUMS.txt \
-            --title "${{ github.ref_name }}" \
-            --notes "REWIND release ${{ github.ref_name }}"
+            --title "REWIND ${{ github.ref_name }}" \
+            --notes-file .github/release_notes.md
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rewind-release-builds
+          path: |
+            godot/build/REWIND-Android.apk
+            godot/build/REWIND-Windows-x86_64.zip
+            godot/build/REWIND-Web.zip
+            godot/build/SHA256SUMS.txt
