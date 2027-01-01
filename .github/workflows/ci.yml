@@ -51,11 +51,25 @@ jobs:
           rm -f Godot_v4.8-stable_linux.x86_64.zip Godot_v4.8-stable_export_templates.tpz
           ls "$TEMPLATES" | head -20
 
+      - name: Fetch character models and fonts
+        run: bash .github/scripts/fetch_assets.sh
+
       - name: Import project
         run: Godot_v4.8-stable_linux.x86_64 --headless --path godot --import
 
-      - name: Run automated tests
+      - name: Verify imported assets
+        run: |
+          set -e
+          test "$(ls godot/assets/models/*.glb | wc -l)" -eq 8
+          test "$(ls godot/assets/fonts/*.woff2 | wc -l)" -eq 9
+          ls godot/.godot/imported/ | grep -q "Smooth_Male_LongSleeve"
+          ls godot/.godot/imported/ | grep -q "BarlowCondensed-700"
+
+      - name: Run automated logic tests
         run: Godot_v4.8-stable_linux.x86_64 --headless --path godot res://tests/test_scene.tscn
+
+      - name: Run end-to-end journey test
+        run: Godot_v4.8-stable_linux.x86_64 --headless --path godot res://tests/journey_scene.tscn
 
       - name: Generate debug keystore
         run: |
@@ -112,6 +126,10 @@ jobs:
           unzip -l REWIND-Android.apk | grep -q "classes.dex"
           grep -aq "game_data.part00.dat" REWIND-Windows-x86_64.pck
           grep -aq "game_data.part00.dat" REWIND-Web.pck
+          grep -aq "Smooth_Male_LongSleeve" REWIND-Windows-x86_64.pck
+          grep -aq "Smooth_Male_LongSleeve" REWIND-Web.pck
+          grep -aq "BarlowCondensed-700" REWIND-Windows-x86_64.pck
+          grep -aq "BarlowCondensed-700" REWIND-Web.pck
           AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt 2>/dev/null | tail -1 || true)
           if [ -n "$AAPT" ] && [ -x "$AAPT" ]; then
             "$AAPT" dump badging REWIND-Android.apk | grep -q "package: name='com.ayoistooslick.rewind'"
